@@ -111,13 +111,13 @@ ORCA worktree set --worktree id:<repoId>::<path> --comment "<what it is doing>" 
   This matters beyond tidiness: a child outside its parent's card is invisible where the user
   looks for it, so a running session reads as a missing one.
 - **`--name` must say what the work is about, not just which ticket it is.** It becomes the
-  branch and the card title, and `proj-3454-review` tells the user nothing when five of
+  branch and the card title, and `proj-1234-review` tells the user nothing when five of
   those are open at once. Add two or three words of subject:
-  `proj-3809-stage-attribution-review`, not `proj-3809-review`.
+  `proj-1234-export-timeout-review`, not `proj-1234-review`.
 - Then set a readable card title as well, since the branch name is a poor one:
 
   ```text
-  ORCA worktree set --worktree id:<repoId>::<path> --display-name "PROJ-3809 review: Stage change attribution" --json
+  ORCA worktree set --worktree id:<repoId>::<path> --display-name "PROJ-1234 review: Export timeout" --json
   ```
 
   Pattern: `<TICKET> <what kind of work>: <subject in a few words>`. The `--comment` says

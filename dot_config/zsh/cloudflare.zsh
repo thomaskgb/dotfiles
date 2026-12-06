@@ -28,7 +28,7 @@ cf-token() {
 # flarectl wrapper: injects the token per invocation instead of exporting it
 # globally. Good for readable table output, e.g.
 #   flarectl zone list
-#   flarectl dns list --zone tdlx.nl
+#   flarectl dns list --zone example.com
 flarectl() {
   local token
   token="$(cf-token)" || { print -u2 "flarectl: no Cloudflare token in keychain"; return 1; }
@@ -73,7 +73,7 @@ cf() {
     "${data_args[@]}"
 }
 
-# Resolve a zone name to its zone ID: zid=$(cf-zone tdlx.nl)
+# Resolve a zone name to its zone ID: zid=$(cf-zone example.com)
 cf-zone() {
   [[ -n "$1" ]] || { print -u2 "usage: cf-zone <zone-name>"; return 2; }
   cf "/zones?name=$1" | jq -r '.result[0].id // empty'

@@ -1,0 +1,75 @@
+# drive-tidy rules: example with made-up values.
+#
+# The real file is personal and lives in Google Drive, at
+#   My Drive/mission-control/_config/drive-tidy/rules.toml
+# (or wherever DRIVE_TIDY_RULES points). drive-tidy reads it at runtime.
+# It is data only: nothing in it is executed.
+#
+# Patterns are Python regular expressions, matched case-insensitively.
+# Paths are relative to the Drive root (the "My Drive" folder that holds this
+# file) unless noted.
+
+[paths]
+# drive = "~/Library/CloudStorage/GoogleDrive-someone@example.com/My Drive"
+#   Optional. Only needed when the rules file is not inside My Drive.
+finances = "company/admin/finance"
+invoices = "company/admin/finance/invoices"     # invoices/<year>/Q<n>/, plus _review/
+inbox = "_inbox"                                # non-invoices land in _inbox/<year>-Q<n>/
+display_root = ""                               # paths in the report are shown relative to this
+icloud_inbox = "~/Library/Mobile Documents/com~apple~CloudDocs/_inbox"
+
+[match]
+# Files left exactly where they are, because their home is not decided yet.
+leave_alone = 'simulation'
+# A document addressed to the company is the company's, whatever the vendor,
+# and skips the household routes. Typically the VAT number and the legal name.
+addressed_to_company = 'BE\s?0123\.?456\.?789|example\s+bv'
+# Filenames that mention invoices without being one, on top of the generic
+# document types the script already knows.
+not_invoice_extra = 'ticket|boarding'
+
+[finance_options]
+# Finance destinations that nest one folder deeper, per year in the filename.
+by_year = ['filings/annual_accounts']
+
+# Household documents: never booked as a company cost. First match wins.
+# rename = true files them as YYYYMMDD_<Vendor>.pdf when vendor and date are found.
+[[household]]
+pattern = 'example-energy\.com'
+dest = "household/utilities/energy"
+rename = false
+
+# Finance paperwork that is not an invoice, matched against filename plus heading.
+# dest is relative to paths.finances; drive_dest is relative to the Drive root.
+[[finance]]
+pattern = 'annual accounts|balance sheet'
+dest = 'filings/annual_accounts'
+
+[[finance]]
+pattern = 'vehicle purchase agreement'
+drive_dest = "company/admin/vehicles"
+
+# Vendor detection. First match wins, so specific rules go first.
+# Tested against the filename plus the first-page text.
+[[vendor]]
+name = 'ExampleTelecom'
+pattern = 'Example Telecom|Customer number\s+000000000'
+
+[[vendor]]
+name = 'ExampleHosting'
+pattern = 'examplehosting\.com'
+
+[yuki]
+# Invoice filenames already in the bookkeeping system when the archive was
+# first sorted. ~/.local/state/drive-tidy/yuki-index.json adds to this.
+seed = [
+  'invoice-0001.pdf',
+]
+
+# Invoice dates the parser cannot read, as YYYYMMDD.
+[date_overrides]
+'invoice_0002.pdf' = '20260101'
+
+# Invoice-like documents that need a human call before being booked.
+[force_review]
+'conference order 0003.pdf' = 'Event order: business expense or personal?'
