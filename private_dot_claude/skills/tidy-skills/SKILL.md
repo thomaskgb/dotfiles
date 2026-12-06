@@ -23,8 +23,10 @@ item.
 
 ## Local settings
 
-Read `~/.claude/tidy-skills.local.md` first if it exists. It is personal and
-never committed, and may add: extra files in scope (a repo's prompt folder,
+Read the personal notes first if they exist:
+`~/Library/CloudStorage/GoogleDrive-*/My Drive/mission-control/_config/claude/tidy-skills.local.md`,
+or `~/.claude/tidy-skills.local.md` on a machine without that Drive. They are
+personal and never committed (this repo is public), and may add: extra files in scope (a repo's prompt folder,
 another memory directory), different budgets, notes that must never be
 reworded, and where verified knowledge should be written. Anything it says
 wins over the defaults below.

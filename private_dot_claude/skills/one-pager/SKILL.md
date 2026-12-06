@@ -20,8 +20,10 @@ built from whichever components fit its content.
 
 ## Local settings
 
-Read `~/.claude/one-pager.local.md` first if it exists. It is personal and
-never committed, and may set a house style (fonts, colours, logo), worked
+Read the personal notes first if they exist:
+`~/Library/CloudStorage/GoogleDrive-*/My Drive/mission-control/_config/claude/one-pager.local.md`,
+or `~/.claude/one-pager.local.md` on a machine without that Drive. They are
+personal and never committed (this repo is public), and may set a house style (fonts, colours, logo), worked
 examples, and where to check facts. Anything it says wins over the defaults
 below.
 
