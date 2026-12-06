@@ -5,60 +5,45 @@ description: Friday end-of-week review. Pulls what actually happened this week (
 
 # brief-week
 
-Friday review. Claude drafts, Thomas reacts. Hard limit: the brief is 300 words or fewer, the reply Thomas has to give is two lines.
+Friday review. Claude drafts, the user reacts. Hard limit: the brief is 300 words or fewer, the reply the user has to give is two lines.
 
-Design and rationale: Notion page "Daily Brief & Weekly Review: skill design plan" (NOTION_PAGE_ID). Do not re-derive the design; follow it.
+## Personal notes first
 
-## Fixed references
+Read `~/Library/CloudStorage/GoogleDrive-*/My Drive/mission-control/_config/claude/brief-week.local.md`
+before anything else. It holds what this public file leaves out:
 
-| Thing | Where |
-|---|---|
-| Top three per mission | Todoist project 🥇 Weekly priorities, id `TODOIST_ID`. Sections: ✈️ Employer `TODOIST_ID`, 👨‍💼 Next mission / TDLX `TODOIST_ID`, 👊 Personal `TODOIST_ID` |
-| Review log (output) | Notion page `NOTION_PAGE_ID`, append-only, newest first |
-| Later list (pruning outcome L) | Notion page `NOTION_PAGE_ID` |
-| Missions Overview (rules, stances) | Notion page `NOTION_PAGE_ID` |
-| Life Thesis (project rows) | Notion page `NOTION_PAGE_ID` |
+- the design page to follow (do not re-derive the design);
+- **fixed references**: the Todoist priorities project and its section ids, and the Notion Review log, Later list, Missions Overview and Life Thesis pages;
+- the **mission map**: which Todoist project or section belongs to which mission, and each mission's stance (Push, Maintain, Park, bounded);
+- personal pulls and rules on top of the ones below, and the pruning scope.
 
-Mission map for attributing activity:
-
-| Todoist project or section | Mission | Stance |
-|---|---|---|
-| ✈️ Employer | Employer | from mission page |
-| 👨‍💼TDLX: marketing, research | Next mission | Push |
-| 👨‍💼TDLX: finance | Admin | Maintain, never counts as progress |
-| 👨‍💼TDLX: SIDE_BET_A, SIDE_BET_B | Side bets | Park, zero open tasks allowed |
-| 👊Personal, 👫 Shared, 🏠 OMH Reno | Personal | Push |
-| 👨‍💻 coding, 🖨️ 3D printing | Personal (Workshop) | bounded |
-| Inbox | unmapped | flag if more than 5 items |
+If the file cannot be read (Drive not mounted), say so and stop: without the map the brief cannot attribute anything. Never copy its contents into this repo: it is public.
 
 ## Procedure
 
-Week window: Monday 00:00 to now, Europe/Brussels. Thomas's Todoist user id comes from `user-info`; pass it as `initiatorId` everywhere, otherwise collaborators' completions leak in.
+Week window: Monday 00:00 to now, in the user's timezone. The user's Todoist user id comes from `user-info`; pass it as `initiatorId` everywhere, otherwise collaborators' completions leak in.
 
 ### 1. Pull (all in parallel, no interpretation yet)
 
-- Todoist `find-activity`: objectType task, eventType completed, this week, initiator Thomas. Then eventType added, and updated (reschedules).
-- Todoist `get-overview` of 🥇 Weekly priorities: which items are checked, which are open, per section.
+- Todoist `find-activity`: objectType task, eventType completed, this week, initiator the user. Then eventType added, and updated (reschedules).
+- Todoist `get-overview` of the priorities project: which items are checked, which are open, per section.
 - Todoist `find-tasks` filter `overdue`, and Inbox count.
-- Calendar `list_events` for the week: hours per mission by attributing each event by title and attendees. Look explicitly for a Next mission half-day block.
-- Garmin `garmin_activities` for the week: number of training sessions.
+- Calendar `list_events` for the week: hours per mission by attributing each event by title and attendees.
 - Notion `notion-search` with `last_edited_date_range` this week, titles only. Read the status log of any mission page edited.
 - Gmail `search_threads` `from:me after:<monday>`: subjects only, grouped by thread.
-- Local git: `for r in ~/github/*/.git; do git -C "${r%/.git}" log --since=<monday> --author=thomas --oneline; done`.
-- Employer: ask Thomas for his two-line status. Do not pull Employer detail from anywhere else.
+- Local git: `for r in ~/github/*/.git; do git -C "${r%/.git}" log --since=<monday> --author="$(git config user.name)" --oneline; done`.
+- Anything the personal notes add.
 
 ### 2. Draft the brief (300 words max)
 
 1. **The week in one table**: mission by top-three item, each marked done, carried or dropped, plus calendar hours for that mission.
 2. **Off-priority work**: what took time that no priority asked for. Say whether it should become a priority or stop.
-3. **Rules that fired**: list only the ones that did. Rules:
+3. **Rules that fired**: list only the ones that did. Rules, plus any in the personal notes:
    - A top-three item untouched all week is carried (once) or dropped. Carried twice in a row: say "this is a wish, not a priority".
-   - Any activity on a Parked item (SIDE_BET_A, SIDE_BET_B).
-   - Next mission half-day missing from the calendar, or eaten: name the client deadline that ate it.
+   - Any activity on a Parked mission.
    - More than two missions on Push.
    - A non-parked mission with no status log entry in 14 days is quietly dead.
    - Calendar hours per mission more than half away from the mission's stated weekly budget.
-   - Fewer than 2 training sessions this week. Zero is a red line and goes first.
    - Inbox above 5 items.
    Ignore Todoist priority flags entirely; they carry no signal.
 4. **Bigger picture**: one paragraph. Which Life Thesis project row did the week move, if any.
@@ -69,7 +54,7 @@ Then one piece of advice, one sentence, and stop. No second opinion, no list of 
 
 ### 3. Pruning batch
 
-Scope: Inbox, 👊Personal (excluding section books), 👨‍💼TDLX, 👨‍💻 coding, 👫 Shared, ✈️ Employer, 🥇 Weekly priorities. Never 🏠 OMH Reno or 🖨️ 3D printing unless Thomas asks.
+Scope: as listed in the personal notes. Anything not listed there is out of scope unless the user asks.
 
 Candidates, oldest first, 10 max:
 - undated and untouched for 90+ days: `find-tasks` filter `created before: -90 days & no date`, then drop any with activity in the last 90 days;
@@ -79,19 +64,19 @@ Candidates, oldest first, 10 max:
 
 Present each as one line: `id | project/section | task | age | suggested D/L/K`.
 
-Outcomes, applied only after Thomas answers, one letter per line:
+Outcomes, applied only after the user answers, one letter per line:
 - **D** done in reality: `complete-tasks`.
 - **L** still an idea: append one bullet to the Later list page (task text plus origin project), then `complete-tasks`.
-- **K** keep: `reschedule-tasks` to a date Thomas gives, default next Monday.
+- **K** keep: `reschedule-tasks` to a date the user gives, default next Monday.
 - No answer, or anything unclear: nothing happens. Never `delete-object`.
 
 ### 4. Write
 
-Append to the Review log page with `notion-update-page` `insert_content` at position start, using the entry format shown on that page. Include Thomas's reply verbatim under **Thomas** once he has given it, and the pruning counts.
+Append to the Review log page with `notion-update-page` `insert_content` at position start, using the entry format shown on that page. Include the user's reply verbatim once given, and the pruning counts.
 
-### 5. Reply to Thomas
+### 5. Reply
 
-The brief itself, in chat, then wait. After his answer: apply pruning, update the log entry, and confirm in three lines or fewer.
+The brief itself, in chat, then wait. After the answer: apply pruning, update the log entry, and confirm in three lines or fewer.
 
 ## --short
 
@@ -100,6 +85,6 @@ Busy week fallback. Steps 1 and 2.1 only, then the single most important rule th
 ## Working rules
 
 - Facts first, opinion second, one piece of advice, stop.
-- Nothing in Todoist or Notion is changed before Thomas has answered, except the Review log entry.
+- Nothing in Todoist or Notion is changed before the user has answered, except the Review log entry.
 - No em dashes, no en dashes, no arrows in anything written.
 - If a data source fails, say which one and carry on with the rest. A brief with a gap beats no brief.

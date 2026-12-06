@@ -15,8 +15,8 @@ Two ways this skill is the wrong one for the repo you are in. Check both first.
 
 1. **Wrong forge.** Run `git remote -v`. If the remote is not `github.com`, stop.
    A `gitlab.com` remote means the repo ships through merge requests and `glab`,
-   not `gh` - hand off to that repo's own skills or commands (in `employer/fuse`:
-   `/create-merge-request`, then `review-mr` / `fix-mr` / `ship-mr`) and do not
+   not `gh` - hand off to that repo's own skills or commands (typically a
+   create-merge-request command followed by its review and ship skills) and do not
    run any step below. Same for any other non-GitHub forge: ask rather than guess.
 2. **Repo has its own.** If the repo has its own `.claude/skills/open-pr`, that one
    wins: it carries the build command, deploy behaviour and known traps for that project.
