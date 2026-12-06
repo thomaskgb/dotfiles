@@ -32,9 +32,13 @@ chezmoi apply
 ## Features
 
 - **Cross-platform**: Works on macOS and Linux servers
-- **Secure**: Sensitive configs marked as private
+- **Secure**: no secrets or personal data in the repo, see "Personal data" below
 - **Modern**: Uses latest tooling (LazyVim, chezmoi, etc.)
 - **Organized**: Follows XDG Base Directory specification
+
+## Personal data
+
+This repo is public, so it holds logic and never personal data. Anything personal (account and customer numbers, addresses, folder layouts, client names, task and page IDs) lives in Google Drive under `My Drive/mission-control/_config/`, and the public file reads it at runtime: `drive-tidy` loads `drive-tidy/rules.toml` (data only, never executed; see `docs/drive-tidy-rules.example.toml`), and skills read `claude/<skill>.local.md`. Those tools only run where Drive is mounted anyway, so a new machine needs no key, token or extra setup: once Drive syncs, they work. If you add something personal, put it there and reference it, rather than committing it here.
 
 ## Deployment
 

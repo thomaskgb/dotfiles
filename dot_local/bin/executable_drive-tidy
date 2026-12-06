@@ -6,7 +6,7 @@ that matches their *invoice date*, not the date they happened to be saved.
 Everything else goes to _inbox/<year>-Q<n>/ by save date.
 
 A Finder tag records where an invoice already is:
-  yuki       already at Yuki (arrived via Lucy, or CC'd to yukiworks.be)
+  yuki       already at Yuki (arrived via Lucy, or CC'd to Yuki directly)
   to_upload  filed, but still needs uploading to Yuki yourself
 
 Every run writes a ledger so it can be undone in full.
@@ -15,6 +15,7 @@ Every run writes a ledger so it can be undone in full.
 import argparse
 import hashlib
 import json
+import os
 import plistlib
 import re
 import shutil
@@ -23,15 +24,91 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
-DRIVE = Path(
-    "/Users/thomas/Library/CloudStorage/GoogleDrive-user@example.com/My Drive"
-)
-FINANCES = DRIVE / "mission-control/2_🏙TDLX/10_admin/11_finance"
-INVOICES = FINANCES / "transactions/invoices"
+# Everything personal (folder layout, vendors and their account numbers, the
+# company's VAT number, real invoice filenames) lives in a rules file inside
+# Google Drive itself, not in this public script. The script only works where
+# Drive is mounted anyway, so a new machine needs no extra setup. The file is
+# TOML, data only: whoever can edit that Drive folder can change the rules but
+# cannot run code here. Every mounted Drive account is searched;
+# DRIVE_TIDY_RULES overrides the search. drive-tidy-rules.example.toml in the
+# dotfiles repo documents every key.
+RULES_GLOB = ("Library/CloudStorage/GoogleDrive-*/My Drive/"
+              "mission-control/_config/drive-tidy/rules.toml")
+
+
+def find_rules_file():
+    if os.environ.get("DRIVE_TIDY_RULES"):
+        return Path(os.environ["DRIVE_TIDY_RULES"]).expanduser()
+    found = sorted(Path.home().glob(RULES_GLOB))
+    if len(found) > 1:
+        sys.exit("drive-tidy: more than one rules file found, set DRIVE_TIDY_RULES:\n  "
+                 + "\n  ".join(map(str, found)))
+    if not found:
+        sys.exit(f"drive-tidy: no rules file at ~/{RULES_GLOB}\n"
+                 f"Is Google Drive mounted? Start one from "
+                 f"drive-tidy-rules.example.toml in the dotfiles repo.")
+    return found[0]
+
+
+def drive_root(rules_file, configured):
+    """The Drive root is the "My Drive" folder holding the rules file, unless
+    the rules name one, so no account name has to be written down anywhere."""
+    if configured:
+        return Path(configured).expanduser()
+    for parent in rules_file.parents:
+        if parent.name == "My Drive":
+            return parent
+    sys.exit(f"drive-tidy: {rules_file} is not inside a My Drive folder; "
+             f"set paths.drive in it")
+
+
+def load_rules(path):
+    try:
+        import tomllib
+    except ImportError:
+        sys.exit("drive-tidy: needs Python 3.11 or newer (tomllib)")
+    if not path.is_file():
+        sys.exit(f"drive-tidy: no rules file at {path}")
+    try:
+        with path.open("rb") as f:
+            raw = tomllib.load(f)
+        paths = raw["paths"]
+        match = raw.get("match", {})
+        drive = drive_root(path, paths.get("drive"))
+        finances = drive / paths["finances"]
+
+        def compiled(key):
+            return re.compile(match[key], re.I) if match.get(key) else None
+
+        return {
+            "DRIVE": drive,
+            "FINANCES": finances,
+            "INVOICES": drive / paths["invoices"],
+            "INBOX": drive / paths["inbox"],
+            "ICLOUD_INBOX": Path(paths["icloud_inbox"]).expanduser(),
+            "DISPLAY_ROOT": drive / paths.get("display_root", ""),
+            "LEAVE_ALONE": compiled("leave_alone"),
+            "ADDRESSED_TO_COMPANY": compiled("addressed_to_company"),
+            "NOT_INVOICE_EXTRA": match.get("not_invoice_extra", ""),
+            "FINANCE_BY_YEAR": set(raw.get("finance_options", {}).get("by_year", [])),
+            "HOUSEHOLD_ROUTES": [
+                (r["pattern"], drive / r["dest"], r.get("rename", False))
+                for r in raw.get("household", [])],
+            # A plain string is a folder under FINANCES; a Path is absolute.
+            "FINANCE_ROUTES": [
+                (r["pattern"], drive / r["drive_dest"] if "drive_dest" in r else r["dest"])
+                for r in raw.get("finance", [])],
+            "VENDOR_RULES": [(r["name"], r["pattern"]) for r in raw.get("vendor", [])],
+            "YUKI_SEED": set(raw.get("yuki", {}).get("seed", [])),
+            "DATE_OVERRIDES": dict(raw.get("date_overrides", {})),
+            "FORCE_REVIEW": dict(raw.get("force_review", {})),
+        }
+    except (KeyError, ValueError, TypeError, re.error) as e:
+        sys.exit(f"drive-tidy: bad rules file {path}: {type(e).__name__}: {e}")
+
+
+globals().update(load_rules(find_rules_file()))
 REVIEW = INVOICES / "_review"
-HOME_STREET = DRIVE / "mission-control/3_👫shared/10_admin/11_HOME_STREET"
-INBOX = DRIVE / "_inbox"
-ICLOUD_INBOX = Path.home() / "Library/Mobile Documents/com~apple~CloudDocs/_inbox"
 
 # The Drive root should end up empty, so everything loose there is moved
 # somewhere. The other three are inboxes that only give up files this script is
@@ -44,36 +121,6 @@ SOURCES = [
     (REVIEW, False, False),
 ]
 
-# Documents whose home has not been decided yet. Left exactly where they are
-# rather than guessed at - see the TDLX simulaties, which could belong under
-# salary/vergoeding simulatie but that convention does not exist yet.
-LEAVE_ALONE = re.compile(r"simulatie|simulation", re.I)
-
-# Not everything that arrives is TDLX's. A utility bill for HOME_STREET is
-# addressed to the household, not to the company, and must never be booked as a
-# business cost. Vendor alone is not enough to tell - check who it is addressed
-# to - but these vendors only ever bill the house.
-HOUSEHOLD_ROUTES = [
-    (r"energie\.be|afrekening van Energie",
-     HOME_STREET / "utilities/energie.be/invoices"),
-    (r"\bfluvius\b", HOME_STREET / "utilities/fluvius"),
-    (r"watergroep", HOME_STREET / "utilities/watergroep"),
-]
-
-# Finance paperwork that is not an invoice still has a home of its own.
-# (pattern matched against filename + heading, destination under 1_finances)
-FINANCE_ROUTES = [
-    (r"jaarrekening|wettelijke verslaggeving|resultatenrekening"
-     r"|definitieve balans|liquiditeitstest", "filings/annual_accounts"),
-    (r"term[_ ]sheet|option_contract|offer_acceptance|claims_sales_purchase"
-     r"|sales_contract|aandelenoptie|optifin|warrant",
-     "payroll/Thomas/share_options"),
-    (r"bedrijfsvoorheffing", "filings/payroll_withholding_tax"),
-    (r"loonfiche|loonbrief|individuele rekening", "payroll"),
-    (r"sociale bijdragen|sociaal secretariaat|attest sociale", "filings/social_contributions"),
-    (r"btw-rekeninguittreksel|btw-aangifte|periodieke aangifte", "filings/vat"),
-    (r"rekeninguittreksel|creditcard overzicht", "transactions/bank"),
-]
 LEDGER_DIR = Path.home() / ".local/state/drive-tidy"
 
 
@@ -83,56 +130,9 @@ LEDGER_DIR = Path.home() / ".local/state/drive-tidy"
 # 1 gray, 2 green, 3 purple, 4 blue, 5 yellow, 6 red, 7 orange.
 TAGS = {"yuki": 5, "to_upload": 6}
 
-# Vendor detection. First match wins, so the specific rules come first. Each is
-# (canonical name, pattern tested against the filename plus first-page text).
-VENDOR_RULES = [
-    ("TaxTeam", r"boekhoudkundige prestaties|Fiscaal advies|Yuki - Small|Neerlegging jaarrekening"),
-    ("Proximus", r"Proximus|Klantnummer\s+000000000"),
-    ("Monizze", r"Monizze|supportclient@monizze"),
-    ("OlympusMobility", r"Olympus Mobility"),
-    ("DeTijd", r"news@example|Mediafin|Lezersservice"),
-    ("123inkt", r"123inkt"),
-    ("Energie", r"Energie\.be|afrekening van Energie"),
-    ("Google", r"Google Workspace|payments-noreply@google"),
-    ("Anthropic", r"Anthropic"),
-    ("Adobe", r"Adobe Systems|Adobe_Transaction"),
-    ("DigitalOcean", r"DigitalOcean"),
-    ("4411", r"4411\.be|Arrive Belgium"),
-    ("HotelDeHallen", r"Hotel De Hallen"),
-    ("ChateauDeVignee", r"chateaudevignee|Vign\S+e Management"),
-    ("EuropAssistance", r"Europ Assistance|BETALINGSBERICHT"),
-    ("Artimar", r"Artimar|Muurbekleding"),
-    ("Allianz", r"Allianz"),
-    ("Liantis", r"Liantis"),
-    ("Perplexity", r"Perplexity"),
-    ("MijnHost", r"mijn\.host"),
-    ("Netwerkkabel", r"Netwerkkabel\.eu"),
-    ("Bartender", r"Bartender App LLC|Bartender Pro"),
-    ("Profielgigant", r"Profielgigant"),
-    ("Serviparc", r"Serviparc|Servipark"),
-    ("Orange", r"Orange Belgium"),
-]
-
-# Invoices Lucy mailed us, or that were CC'd straight to Yuki, so Yuki already
-# has them. This script cannot reach Gmail itself; the agent running it can, and
-# refreshes YUKI_INDEX before each run (see the skill). The seed below is the
-# snapshot taken when the archive was first sorted, and stays as a fallback.
-YUKI_SEED = {
-    "invoice-REDACTED.pdf",
-    "invoice-REDACTED.pdf",
-    "invoice-REDACTED.pdf",
-    "invoice-REDACTED.pdf",
-    "invoice-REDACTED.pdf",
-    "invoice-REDACTED.pdf",
-    "invoice-000158afb09a88304d02b989.pdf",
-    "invoice-REDACTED.pdf",
-    "invoice-REDACTED.pdf",
-    "invoice-REDACTED.pdf",
-    "Factuur-REDACTED-3.pdf",
-    "factuur.pdf",
-    "invoice-REDACTED-4.pdf",
-}
-
+# Invoices already in the bookkeeping system. This script cannot reach Gmail
+# itself; the agent running it can, and refreshes YUKI_INDEX before each run
+# (see the skill). YUKI_SEED from the rules file is the fallback snapshot.
 YUKI_INDEX = Path.home() / ".local/state/drive-tidy/yuki-index.json"
 
 
@@ -152,33 +152,12 @@ def load_yuki_index():
 ALREADY_AT_YUKI, YUKI_REFRESHED = load_yuki_index()
 
 
-# Dates that only exist as a column header with the value on the line below,
-# which is not worth writing a table parser for.
-DATE_OVERRIDES = {
-    "invoice_REDACTED_5.pdf": "20260716",             # Energie.be, period to 01.07
-    "DigitalOcean Invoice 2026 Jul (0000000-000000000).pdf": "20260801",
-    "Factuur-REDACTED-3.pdf": "20260714",
-    "Factuur-REDACTED-2.pdf": "20260909",                # Netwerkkabel, d-m-yyyy
-    "invoice_REDACTED_6_Bartender-App-LLC.pdf": "20260911",  # Paddle, "11th September 2026"
-    "invoice-REDACTED.pdf": "20260930",  # Orange via Lucy, Factuurdatum 30/09/2026
-    "invoice-REDACTED.pdf": "20260930",  # Serviparc via Lucy, Factuurdatum 30/09/2026
-    "Factuur_REDACTED_1.pdf": "20260802",  # date of the Europ Assistance mail
-}
-
-# Documents that look invoice-ish but need a human call before being booked.
-FORCE_REVIEW = {
-    "Factuur PARTNER_NAME-2603957.pdf":
-        "Artimar wall cladding, addressed to PARTNER_NAME at the home "
-        "address - looks personal rather than TDLX",
-    "Event 2026 - order 000000000.pdf":
-        "Event order confirmation - business expense or personal?",
-}
-
 # Only the top of the first page counts: an invoice announces itself in its
 # heading, whereas annual accounts or a term sheet merely mention amounts.
 INVOICE_HEADING = re.compile(
     r"\b(factuur|invoice|rechnung|bill|afrekening"
-    r"|premiebericht|vervaldagbericht|betalingsbericht)\b", re.I)
+    r"|premiebericht|vervaldagbericht|betalingsbericht"
+    r"|uitnodiging tot betaling)\b", re.I)
 HEADING_LINES = 25
 
 # Receipts photographed on the phone arrive already named to the convention,
@@ -190,7 +169,7 @@ NOT_INVOICE = re.compile(
     r"term[_ ]sheet|jaarrekening|balans|verslaggeving|resultatenrekening"
     r"|plan van aanpak|simulatie|factuurvoorwaarden|algemene voorwaarden"
     r"|polis|bevestigingsbrief|termination|docusign|-signed|verzekeringsbewijs"
-    r"|crew|ticket|tracker|marathon|VLABEL",
+    + (f"|{NOT_INVOICE_EXTRA}" if NOT_INVOICE_EXTRA else ""),
     re.I,
 )
 
@@ -207,6 +186,16 @@ DATE_PATTERNS = [
     (r"^[ \t]*datum[ \t]*:?" + GAP + r"(\d{1,2})[-/.](\d{1,2})[-/.](\d{4})", "dmy"),
     (r"^[ \t]*date[ \t]*:?" + GAP + r"(\d{1,2})[-/.](\d{1,2})[-/.](\d{4})", "dmy"),
     (r"^[ \t]*datum[ \t]*:?" + GAP + r"(\d{1,2})\s+([a-z]+)\s+(\d{4})", "dmy_name"),
+    # Tesla: "Factuurdatum   01-Nov-2026".
+    (r"(?:factuurdatum|invoice date)" + GAP +
+     r"(\d{1,2})[-/. ]([A-Za-z]{3,9})[-/. ](\d{4})", "dmy_name"),
+    # Label in a column header, value at the start of the next line (VSK).
+    (r"factuurdatum[^\n]*\n[ \t]*(\d{1,2})[-/.](\d{1,2})[-/.](\d{4})", "dmy"),
+    # "Datum:" further along the line, right of an address block (Megekko).
+    # \b keeps "Vervaldatum:" out.
+    (r"\bdatum[ \t]*:" + GAP + r"(\d{1,2})[-/.](\d{1,2})[-/.](\d{4})", "dmy"),
+    # Last resort: a letter dated on a line of its own (Legal Village).
+    (r"^[ \t]*(\d{1,2})\s+([a-z]+)\s+(\d{4})[ \t]*$", "dmy_name"),
 ]
 
 MONTHS_NL = {
@@ -239,7 +228,10 @@ def find_invoice_date(text):
                     d, mo, y = int(m.group(1)), int(m.group(2)), int(m.group(3))
                 elif kind == "dmy_name":
                     d = int(m.group(1))
-                    mo = MONTHS_NL.get(m.group(2).lower())
+                    month = m.group(2).lower()
+                    mo = MONTHS_NL.get(month) or MONTHS_EN.get(
+                        {"mrt": "mar", "mei": "may", "okt": "oct"}.get(
+                            month[:3], month[:3]))
                     y = int(m.group(3))
                 else:
                     mo = MONTHS_EN.get(m.group(1)[:3].lower())
@@ -307,9 +299,15 @@ def classify(path):
         return {"action": "inbox", "saved": saved}
 
     text_probe = pdf_text(path)
-    for pattern, dest in HOUSEHOLD_ROUTES:
-        if re.search(pattern, f"{name}\n{text_probe}", re.I):
-            return {"action": "household", "dest_dir": dest}
+    if not (ADDRESSED_TO_COMPANY and ADDRESSED_TO_COMPANY.search(text_probe)):
+        for pattern, dest, rename in HOUSEHOLD_ROUTES:
+            if re.search(pattern, f"{name}\n{text_probe}", re.I):
+                item = {"action": "household", "dest_dir": dest}
+                vendor = find_vendor(f"{name}\n{text_probe}")
+                date = find_invoice_date(text_probe) or date_from_filename(name)
+                if rename and vendor and date:
+                    item["rename"] = f"{date:%Y%m%d}_{vendor}.pdf"
+                return item
 
     prenamed = PRENAMED.match(path.stem)
     if prenamed and path.suffix.lower() == ".pdf":
@@ -326,14 +324,14 @@ def classify(path):
     haystack = f"{name}\n{text}"
     heading = "\n".join(haystack.splitlines()[:HEADING_LINES])
 
-    if LEAVE_ALONE.search(name):
+    if LEAVE_ALONE and LEAVE_ALONE.search(name):
         return {"action": "inbox", "saved": saved}
 
     for pattern, subfolder in FINANCE_ROUTES:
         if re.search(pattern, f"{name}\n{heading}", re.I):
             year = re.search(r"(20\d{2})", name)
             dest = FINANCES / subfolder
-            if subfolder == "filings/annual_accounts" and year:
+            if subfolder in FINANCE_BY_YEAR and year:
                 dest = dest / year.group(1)
             return {"action": "finance", "dest_dir": dest}
 
@@ -363,7 +361,7 @@ def classify(path):
 
 
 def archive_digests():
-    """md5 -> filed name, for every PDF already filed under 1_finances."""
+    """md5 -> filed name, for every PDF already filed under FINANCES."""
     digests = {}
     if not FINANCES.is_dir():
         return digests
@@ -464,7 +462,7 @@ def build_plan():
                                   f"already filed as {prior[1]}, but the bytes "
                                   f"differ - check which copy to keep"}
         elif item["action"] == "household":
-            item["dest"] = item["dest_dir"] / path.name
+            item["dest"] = item["dest_dir"] / item.get("rename", path.name)
         elif item["action"] == "finance":
             # A _2 suffix only ever comes from parking a name clash in
             # _review; strip it so the clash is still seen on re-audit.
@@ -501,10 +499,10 @@ def render(plan):
               f"{item['dest'].relative_to(INVOICES)}")
     for item in groups["household"]:
         print(f"  [house ] {item['src'].name[:50]:50} -> "
-              f"{item['dest'].parent.relative_to(HOME_STREET)}/")
+              f"{item['dest'].relative_to(DISPLAY_ROOT)}")
     for item in groups["finance"]:
         print(f"  [filing] {item['src'].name[:50]:50} -> "
-              f"{item['dest'].parent.relative_to(FINANCES)}/")
+              f"{item['dest'].parent.relative_to(DISPLAY_ROOT)}/")
     for item in groups["review"]:
         print(f"  [review] {item['src'].name[:50]:50} -- {item['reason']}")
     for item in groups["inbox"]:

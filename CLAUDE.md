@@ -253,3 +253,7 @@ After making changes:
    mirror the `on-window-detected` rules in `aerospace.toml`. When they drift,
    the toggle switches to an empty workspace and the app can end up frontmost
    but parked in the bottom-right corner with its border highlighted.
+7. **This repo is public: no personal data in it.** Account numbers, addresses,
+   folder layouts, client or employer internals, task and page IDs go in Google
+   Drive under `My Drive/mission-control/_config/` and are read at runtime. See
+   "Personal data" in `README.md`.
