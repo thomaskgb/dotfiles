@@ -1,0 +1,48 @@
+# ice-update config: example with made-up values.
+#
+# The real file is personal and lives in Google Drive, at
+#   My Drive/mission-control/_config/ice-update/config.toml
+# (or wherever ICE_UPDATE_CONFIG or --config points). It is data only: no
+# passwords, nothing in it is executed.
+#
+# Relative paths are relative to the "My Drive" folder that holds this file.
+# Absolute paths and ~ work too.
+
+# The shadow vault: the source of truth.
+shadow = "vaults/shadow.kdbx"
+
+# Entries carrying this tag in shadow make up ICE (matched case-insensitively).
+tag = "ICE"
+
+# YubiKey HMAC-SHA1 challenge-response slot that shadow uses.
+# --yubikey-slot overrides it, --no-yubikey skips it.
+yubikey_slot = "2"
+
+# Argon2id unlock time to aim for on this Mac, in seconds, when a new ICE
+# vault is created (or with --retune). Phones and KeeWeb are slower.
+target_seconds = 1.0
+
+# Every place ICE gets copied to. A destination is written when its folder
+# exists; under /Volumes the volume must also be mounted. Otherwise it is
+# reported as pending. Each copy replaces the file at the same path, so share
+# links keep pointing at it, and the previous one is kept as <name>.prev.
+[[destination]]
+name = "Drive"
+path = "vaults/ice/ice.kdbx"
+
+[[destination]]
+name = "iCloud"
+path = "~/Library/Mobile Documents/com~apple~CloudDocs/ICE/ice.kdbx"
+
+[[destination]]
+name = "go-bag USB"
+path = "/Volumes/EXAMPLE-USB/ice.kdbx"
+
+[[destination]]
+name = "cold drive"
+path = "/Volumes/EXAMPLE-COLD/ice/ice.kdbx"
+
+# Copies the script cannot make. Printed as a reminder on every run.
+manual = [
+  "Copy ice.kdbx to the second person's phone",
+]

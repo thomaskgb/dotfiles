@@ -1,0 +1,687 @@
+#!/usr/bin/env -S uv run --quiet --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["pykeepass>=4.1,<5"]
+# ///
+"""Rebuild the ICE vault from the shadow vault and copy it to every backup.
+
+The shadow vault is the source of truth. Every entry in it tagged ICE (the
+tag is configurable) is copied, with its group path, notes, custom fields,
+TOTP and attachments, into a fresh KDBX4 vault that opens with a passphrase
+only (Argon2id, 256 MiB, tuned to about a second on this Mac). ICE is never
+edited by hand: each run rebuilds it from scratch, so nothing drifts.
+
+Dry run by default: lists the entries that would go into ICE and where the
+copies would land. --apply builds the vault, reopens it to verify it, and
+replaces each reachable copy atomically, keeping the previous one as
+<name>.prev. A run record goes to ~/.local/state/ice-update/.
+
+Secrets never touch the disk in plaintext: the shadow export is read from
+keepassxc-cli's stdout into memory, passwords are prompted for and handed to
+keepassxc-cli on stdin, and only entry titles are printed or logged.
+
+Personal paths (where shadow lives, where the copies go) are in a config file
+in Google Drive, not in this public script:
+  My Drive/mission-control/_config/ice-update/config.toml
+See docs/ice-update.md and docs/ice-update.example.toml in the dotfiles repo.
+"""
+
+import argparse
+import base64
+import getpass
+import glob
+import hashlib
+import io
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import tomllib
+import uuid
+import xml.etree.ElementTree as ET
+from datetime import datetime
+from pathlib import Path
+
+CONFIG_GLOB = ("Library/CloudStorage/GoogleDrive-*/My Drive/"
+               "mission-control/_config/ice-update/config.toml")
+
+ARGON2ID_UUID = b"\x9e)\x8b\x19V\xdbGs\xb2=\xfc>\xc6\xf0\xa1\xe6"
+KDF_MEMORY = 256 * 1024 * 1024   # bytes; mobile and KeeWeb friendly
+KDF_PARALLELISM = 2
+MIN_WORDS = 7
+
+STANDARD_FIELDS = ("Title", "UserName", "Password", "URL", "Notes")
+
+
+class Fail(Exception):
+    """An error whose message is safe to print (it holds no secret)."""
+
+
+def say(msg=""):
+    print(msg, flush=True)
+
+
+# ---------------------------------------------------------------- config ---
+
+def find_config(explicit):
+    if explicit:
+        return Path(explicit).expanduser()
+    if os.environ.get("ICE_UPDATE_CONFIG"):
+        return Path(os.environ["ICE_UPDATE_CONFIG"]).expanduser()
+    hits = sorted(glob.glob(str(Path.home() / CONFIG_GLOB)))
+    if len(hits) == 1:
+        return Path(hits[0])
+    if not hits:
+        raise Fail("no config found. Expected ~/" + CONFIG_GLOB +
+                   " (or set ICE_UPDATE_CONFIG). See docs/ice-update.md.")
+    raise Fail("more than one config found, set ICE_UPDATE_CONFIG: " +
+               ", ".join(hits))
+
+
+def drive_root(config_file):
+    """Relative paths in the config are relative to the My Drive folder that
+    holds it, so no account name is written down anywhere."""
+    for parent in config_file.parents:
+        if parent.name == "My Drive":
+            return parent
+    return config_file.parent
+
+
+def resolve(path, base):
+    p = Path(os.path.expanduser(path))
+    return p if p.is_absolute() else base / p
+
+
+def load_config(path):
+    try:
+        with open(path, "rb") as f:
+            cfg = tomllib.load(f)
+    except FileNotFoundError:
+        raise Fail(f"config not found: {path}")
+    except tomllib.TOMLDecodeError as e:
+        raise Fail(f"config {path} is not valid TOML: {e}")
+    base = drive_root(path)
+    if "shadow" not in cfg:
+        raise Fail(f"config {path} has no 'shadow' key")
+    dests = []
+    for d in cfg.get("destination", []):
+        if "name" not in d or "path" not in d:
+            raise Fail("every [[destination]] needs a name and a path")
+        dests.append({"name": d["name"], "path": resolve(d["path"], base)})
+    if not dests:
+        raise Fail(f"config {path} lists no [[destination]]")
+    return {
+        "shadow": resolve(cfg["shadow"], base),
+        "tag": cfg.get("tag", "ICE"),
+        "yubikey_slot": str(cfg.get("yubikey_slot", "2")),
+        "target_seconds": float(cfg.get("target_seconds", 1.0)),
+        "database_name": cfg.get("database_name", "ICE"),
+        "destinations": dests,
+        "manual": list(cfg.get("manual", [])),
+    }
+
+
+def reachability(dest_path):
+    """A destination is reachable when its folder exists. Under /Volumes the
+    volume must also be mounted, so a stale folder left by an ejected drive
+    never gets a copy."""
+    parts = dest_path.parts
+    if len(parts) > 2 and parts[1] == "Volumes":
+        vol = Path("/Volumes") / parts[2]
+        if not os.path.ismount(vol):
+            return False, f"volume {vol} not mounted"
+    if not dest_path.parent.is_dir():
+        return False, f"folder {dest_path.parent} does not exist"
+    return True, "ok"
+
+
+# ------------------------------------------------------------- passwords ---
+
+class Secrets:
+    """Prompts with getpass. With --passwords-stdin (tests only) it reads one
+    line per prompt from stdin instead. Never from argv or the environment."""
+
+    def __init__(self, from_stdin):
+        self.from_stdin = from_stdin
+
+    def ask(self, prompt):
+        if self.from_stdin:
+            line = sys.stdin.readline()
+            if not line:
+                raise Fail(f"stdin ended before: {prompt.strip()}")
+            return line.rstrip("\n")
+        return getpass.getpass(prompt)
+
+
+def word_count(passphrase):
+    return len([w for w in re.split(r"[\s\-_.,]+", passphrase) if w])
+
+
+# --------------------------------------------------------------- yubikey ---
+
+def yubikey_present():
+    """True or False when the USB bus can be listed, None when it cannot
+    (then the check is skipped and keepassxc-cli reports any problem)."""
+    if sys.platform == "darwin":
+        cmd, needle = ["ioreg", "-p", "IOUSB", "-w0"], "yubikey"
+    elif shutil.which("lsusb"):
+        cmd, needle = ["lsusb"], "1050:"       # Yubico's USB vendor id
+    else:
+        return None
+    try:
+        out = subprocess.run(cmd, capture_output=True, text=True).stdout
+    except OSError:
+        return None
+    return needle in out.lower()
+
+
+def wait_for_yubikey(secrets):
+    while yubikey_present() is False:
+        if secrets.from_stdin:
+            raise Fail("no YubiKey plugged in")
+        try:
+            input("No YubiKey found. Plug it in and press Enter "
+                  "(Ctrl-C to stop) ")
+        except EOFError:
+            raise Fail("no YubiKey plugged in")
+    say("YubiKey found. Do not touch it: a touch types a one-time code.")
+
+
+# --------------------------------------------------------------- shadow ----
+
+class Shadow:
+    def __init__(self, path, password, slot, cli):
+        self.path = path
+        self.password = password
+        self.slot = slot
+        self.cli = cli
+
+    def _cmd(self, args):
+        cmd = [self.cli, args[0], "-q"]
+        if self.slot:
+            cmd += ["--yubikey", self.slot]
+        return cmd + list(args[1:])
+
+    def _fail(self, what, res):
+        err = (res.stderr or b"").decode(errors="replace").strip()
+        hint = ""
+        if self.slot:
+            hint = (f" (YubiKey slot {self.slot}: is Strongbox quit, and is "
+                    "this the challenge-response slot? Try --yubikey-slot 1.)")
+        raise Fail(f"keepassxc-cli {what} failed: {err or 'no message'}{hint}")
+
+    def export_xml(self):
+        try:
+            res = subprocess.run(
+                self._cmd(["export", "--format", "xml", str(self.path)]),
+                input=(self.password + "\n").encode(),
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        except FileNotFoundError:
+            raise Fail(f"{self.cli} not found. Install it: "
+                       "brew install --cask keepassxc")
+        if res.returncode != 0:
+            self._fail("export", res)
+        start = res.stdout.find(b"<?xml")
+        if start < 0:
+            raise Fail("keepassxc-cli export returned no XML")
+        return res.stdout[start:]
+
+    def attachment(self, entry_path, name):
+        """Read one attachment, byte for byte, without it touching the disk.
+
+        `attachment-export --stdout` is not usable: it pushes the bytes
+        through a text stream and mangles anything that is not valid UTF-8.
+        So keepassxc-cli writes to a named pipe in a private temp folder
+        instead, and we read the other end into memory. A pipe has no
+        storage: the bytes only pass through the kernel."""
+        d = tempfile.mkdtemp(prefix="ice-update-")   # mode 0700
+        fifo = os.path.join(d, "pipe")
+        os.mkfifo(fifo, 0o600)
+        got = {}
+
+        def reader():
+            with open(fifo, "rb") as f:
+                got["data"] = f.read()
+
+        t = threading.Thread(target=reader, daemon=True)
+        t.start()
+        try:
+            res = subprocess.run(
+                self._cmd(["attachment-export", str(self.path), entry_path,
+                           name, fifo]),
+                input=(self.password + "\n").encode(),
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            if t.is_alive() and res.returncode != 0:
+                # keepassxc-cli never opened the pipe: unblock the reader.
+                try:
+                    os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))
+                except OSError:
+                    pass
+            t.join(timeout=30)
+            if res.returncode != 0:
+                self._fail(f"attachment-export of '{name}'", res)
+            if t.is_alive() or "data" not in got:
+                raise Fail(f"attachment '{name}' could not be read")
+            return got["data"]
+        finally:
+            os.unlink(fifo)
+            os.rmdir(d)
+
+
+def parse_tagged(xml_bytes, tag):
+    """Return the tagged entries as plain dicts. History and the recycle bin
+    are skipped."""
+    root = ET.fromstring(xml_bytes)
+    recycle = (root.findtext("Meta/RecycleBinUUID") or "").strip()
+    out = []
+    want = tag.casefold()
+
+    def walk(group, path, top):
+        guid = (group.findtext("UUID") or "").strip()
+        if recycle and guid == recycle and recycle != "AAAAAAAAAAAAAAAAAAAAAA==":
+            return
+        here = path if top else path + [(group.findtext("Name") or "", guid)]
+        titles = {}
+        for e in group.findall("Entry"):
+            t = next((s.findtext("Value") or "" for s in e.findall("String")
+                      if s.findtext("Key") == "Title"), "")
+            titles[t] = titles.get(t, 0) + 1
+        for e in group.findall("Entry"):
+            tags = [t.strip() for t in re.split(r"[,;]", e.findtext("Tags") or "")]
+            if want not in {t.casefold() for t in tags if t}:
+                continue
+            strings = {}
+            for s in e.findall("String"):
+                v = s.find("Value")
+                strings[s.findtext("Key") or ""] = (
+                    (v.text or "") if v is not None else "",
+                    v is not None and v.get("ProtectInMemory") == "True")
+            title = strings.get("Title", ("", False))[0]
+            out.append({
+                "uuid": base64.b64decode(e.findtext("UUID")),
+                "groups": here,
+                "title": title,
+                "duplicate_title": titles.get(title, 0) > 1,
+                "tags": [t for t in tags if t],
+                "icon": e.findtext("IconID"),
+                "strings": strings,
+                "attachments": [b.findtext("Key") for b in e.findall("Binary")],
+            })
+        for g in group.findall("Group"):
+            walk(g, here, False)
+
+    top = root.find("Root/Group")
+    if top is None:
+        raise Fail("shadow export has no root group")
+    walk(top, [], True)
+    return out
+
+
+def display_path(entry):
+    return "/".join([g for g, _ in entry["groups"]] + [entry["title"]])
+
+
+def has_totp(entry):
+    keys = entry["strings"].keys()
+    return "otp" in keys or any(k.startswith("TimeOtp-") for k in keys)
+
+
+def fetch_attachments(shadow, entries):
+    for e in entries:
+        e["blobs"] = {}
+        if not e["attachments"]:
+            continue
+        names = [g for g, _ in e["groups"]] + [e["title"]]
+        if any("/" in n for n in names):
+            raise Fail(f"'{display_path(e)}': a '/' in a group or title "
+                       "stops keepassxc-cli from finding its attachments. "
+                       "Rename it in Strongbox.")
+        if e["duplicate_title"]:
+            raise Fail(f"'{display_path(e)}': another entry in the same group "
+                       "has this title, so keepassxc-cli cannot tell them "
+                       "apart. Rename one in Strongbox.")
+        for name in e["attachments"]:
+            e["blobs"][name] = shadow.attachment("/" + "/".join(names), name)
+
+
+# ----------------------------------------------------------------- build ---
+
+def tune_iterations(target_seconds):
+    import argon2
+    salt, secret = os.urandom(32), os.urandom(32)
+    t0 = time.perf_counter()
+    argon2.low_level.hash_secret_raw(
+        secret=secret, salt=salt, time_cost=2, memory_cost=KDF_MEMORY // 1024,
+        parallelism=KDF_PARALLELISM, hash_len=32, type=argon2.low_level.Type.ID)
+    per_iter = (time.perf_counter() - t0) / 2
+    return max(2, min(40, round(target_seconds / per_iter)))
+
+
+def kdf_params(kp):
+    return kp.kdbx.header.value.dynamic_header.kdf_parameters.data.dict
+
+
+def build(entries, passphrase, iterations, db_name):
+    from pykeepass import create_database
+    kp = create_database(io.BytesIO(), password=passphrase)
+    kdf = kdf_params(kp)
+    kdf["$UUID"].value = ARGON2ID_UUID
+    kdf["M"].value = KDF_MEMORY
+    kdf["P"].value = KDF_PARALLELISM
+    kdf["I"].value = iterations
+    kp.database_name = db_name
+
+    groups = {(): kp.root_group}
+    for e in entries:
+        key = ()
+        for name, guid in e["groups"]:
+            parent = groups[key]
+            key = key + (name,)
+            if key not in groups:
+                g = kp.add_group(parent, name)
+                g.uuid = uuid.UUID(bytes=base64.b64decode(guid))
+                groups[key] = g
+        s = e["strings"]
+        ent = kp.add_entry(groups[key], e["title"],
+                           s.get("UserName", ("", 0))[0],
+                           s.get("Password", ("", 0))[0],
+                           tags=e["tags"] or None, force_creation=True)
+        ent.uuid = uuid.UUID(bytes=e["uuid"])
+        if e["icon"]:
+            ent.icon = e["icon"]
+        for k, (v, protected) in s.items():
+            if k in ("Title",):
+                continue
+            ent._set_string_field(k, v, protected=protected)
+        for name, data in e["blobs"].items():
+            bid = kp.add_binary(data, compressed=True, protected=True)
+            ent.add_attachment(bid, name)
+
+    buf = io.BytesIO()
+    kp.save(buf)
+    return buf.getvalue()
+
+
+def string_fields(entry):
+    out = {}
+    for s in entry._element.findall("String"):
+        out[s.findtext("Key")] = s.findtext("Value") or ""
+    return out
+
+
+def verify_file(path, passphrase, entries):
+    """Reopen the file on disk and check it holds exactly the tagged entries,
+    field for field and byte for byte. Returns the attachment count."""
+    from pykeepass import PyKeePass
+    from pykeepass.exceptions import CredentialsError
+    try:
+        kp = PyKeePass(str(path), password=passphrase)
+    except CredentialsError:
+        raise Fail(f"verify: {path.name} does not open with the passphrase")
+    kdf = kdf_params(kp)
+    if kdf["$UUID"].value != ARGON2ID_UUID or kp.version[0] != 4:
+        raise Fail("verify: output is not KDBX4 with Argon2id")
+    got = {e.uuid.bytes: e for e in kp.entries}
+    want = {e["uuid"]: e for e in entries}
+    if set(got) != set(want):
+        raise Fail(f"verify: entry count {len(got)}, expected {len(want)}")
+    n_att = 0
+    for u, src in want.items():
+        e = got[u]
+        fields = string_fields(e)
+        for k, (v, _) in src["strings"].items():
+            if fields.get(k, "") != v:
+                raise Fail(f"verify: field '{k}' of '{src['title']}' differs")
+        atts = {a.filename: a.data for a in e.attachments}
+        if set(atts) != set(src["blobs"]):
+            raise Fail(f"verify: attachments of '{src['title']}' differ")
+        for name, data in src["blobs"].items():
+            if hashlib.sha256(atts[name]).digest() != hashlib.sha256(data).digest():
+                raise Fail(f"verify: attachment '{name}' of '{src['title']}' "
+                           "differs")
+            n_att += 1
+    return n_att
+
+
+def open_existing(path, passphrase):
+    """Return the existing ICE vault's Argon2 iterations, or raise Fail when
+    the passphrase does not open it."""
+    from pykeepass import PyKeePass
+    from pykeepass.exceptions import CredentialsError
+    try:
+        kp = PyKeePass(str(path), password=passphrase)
+    except CredentialsError:
+        raise Fail(f"the passphrase does not open the existing {path}. "
+                   "Nothing written.")
+    kdf = kdf_params(kp)
+    same = (kdf["$UUID"].value == ARGON2ID_UUID
+            and kdf["M"].value == KDF_MEMORY)
+    titles = sorted(e.title or "" for e in kp.entries)
+    return (kdf["I"].value if same else None), titles
+
+
+# ----------------------------------------------------------------- write ---
+
+def place(data, dest, passphrase, entries):
+    """Write to a temp file next to dest, reopen and verify it, keep the old
+    file as <name>.prev, then swap the new one in atomically."""
+    tmp = dest.with_name(f".{dest.name}.tmp-{os.getpid()}")
+    try:
+        with open(tmp, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        if hashlib.sha256(tmp.read_bytes()).digest() != hashlib.sha256(data).digest():
+            raise Fail("read-back of the temp file differs")
+        n_att = verify_file(tmp, passphrase, entries)
+        if dest.exists():
+            prev = dest.with_name(dest.name + ".prev")
+            prev_tmp = dest.with_name(f".{prev.name}.tmp-{os.getpid()}")
+            shutil.copyfile(dest, prev_tmp)
+            os.replace(prev_tmp, prev)
+        os.replace(tmp, dest)
+        return n_att
+    finally:
+        for p in dest.parent.glob(f".{dest.name}*.tmp-{os.getpid()}"):
+            p.unlink(missing_ok=True)
+
+
+def ledger_dir():
+    base = os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local/state")
+    return Path(base) / "ice-update"
+
+
+def write_ledger(record):
+    d = ledger_dir()
+    d.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    path = d / f"run-{stamp}.json"
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(record, f, indent=2)
+        f.write("\n")
+    return path
+
+
+# ------------------------------------------------------------------ main ---
+
+def main():
+    ap = argparse.ArgumentParser(
+        prog="ice-update",
+        description="Rebuild the ICE vault from shadow entries tagged ICE and "
+                    "copy it to every reachable backup. Dry run unless --apply.")
+    ap.add_argument("--apply", action="store_true",
+                    help="build, verify and write the copies")
+    ap.add_argument("--config", help="config file (default: the one in Drive, "
+                    "or $ICE_UPDATE_CONFIG)")
+    ap.add_argument("--shadow", help="shadow vault path, overrides the config")
+    ap.add_argument("--yubikey-slot", help="YubiKey HMAC-SHA1 slot for shadow "
+                    "(default: config, else 2)")
+    ap.add_argument("--no-yubikey", action="store_true",
+                    help="shadow opens with the password alone")
+    ap.add_argument("--retune", action="store_true",
+                    help="re-measure Argon2 iterations instead of keeping the "
+                    "existing vault's")
+    ap.add_argument("--allow-short-passphrase", action="store_true",
+                    help=f"accept an ICE passphrase under {MIN_WORDS} words")
+    ap.add_argument("--keepassxc-cli", default="keepassxc-cli",
+                    help=argparse.SUPPRESS)
+    ap.add_argument("--passwords-stdin", action="store_true",
+                    help=argparse.SUPPRESS)  # tests only
+    args = ap.parse_args()
+
+    cfg_path = find_config(args.config)
+    cfg = load_config(cfg_path)
+    shadow_path = Path(args.shadow).expanduser() if args.shadow else cfg["shadow"]
+    if not shadow_path.is_file():
+        raise Fail(f"shadow vault not found: {shadow_path}")
+    slot = None if args.no_yubikey else (args.yubikey_slot or cfg["yubikey_slot"])
+    secrets = Secrets(args.passwords_stdin)
+
+    say(f"ice-update: {'APPLY' if args.apply else 'dry run, nothing is written'}")
+    say(f"Shadow: {shadow_path}" + (f" (YubiKey slot {slot})" if slot else ""))
+
+    if slot:
+        wait_for_yubikey(secrets)
+    shadow_pw = secrets.ask("Shadow master password: ")
+    shadow = Shadow(shadow_path, shadow_pw, slot, args.keepassxc_cli)
+    entries = parse_tagged(shadow.export_xml(), cfg["tag"])
+    if not entries:
+        raise Fail(f"no shadow entries are tagged {cfg['tag']}. Nothing to do.")
+
+    entries.sort(key=display_path)
+    say(f"\nEntries tagged {cfg['tag']} ({len(entries)}):")
+    for e in entries:
+        bits = []
+        if e["attachments"]:
+            bits.append(f"{len(e['attachments'])} attachment"
+                        + ("s" if len(e["attachments"]) > 1 else ""))
+        if has_totp(e):
+            bits.append("TOTP")
+        say(f"  {display_path(e)}" + (f"  [{', '.join(bits)}]" if bits else ""))
+
+    dests = []
+    for d in cfg["destinations"]:
+        ok, why = reachability(d["path"])
+        dests.append({**d, "reachable": ok, "why": why,
+                      "exists": ok and d["path"].is_file()})
+
+    say("\nDestinations:")
+    w = max(len(d["name"]) for d in dests)
+    for d in dests:
+        if d["reachable"]:
+            state = "would replace" if d["exists"] else "would create"
+            if args.apply:
+                state = "replace" if d["exists"] else "create"
+        else:
+            state = f"pending, {d['why']}"
+        say(f"  {d['name']:<{w}}  {state}: {d['path']}")
+    for m in cfg["manual"]:
+        say(f"  manual: {m}")
+
+    reachable = [d for d in dests if d["reachable"]]
+    if not reachable:
+        raise Fail("no destination is reachable")
+    if not args.apply:
+        if len(reachable) < 2:
+            say("\nWarning: only one copy would be written. ICE must never "
+                "live in one place only.")
+        say("\nDry run done. Run with --apply to write.")
+        return 0
+
+    # ---- apply
+    existing = [d["path"] for d in reachable if d["exists"]]
+    existing.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+    iterations, old_titles = None, None
+    if existing:
+        passphrase = secrets.ask("ICE passphrase: ")
+        iterations, old_titles = open_existing(existing[0], passphrase)
+    else:
+        say("\nNo ICE vault yet: choosing its passphrase.")
+        passphrase = secrets.ask("New ICE passphrase: ")
+        if secrets.ask("Repeat ICE passphrase: ") != passphrase:
+            raise Fail("the passphrases do not match. Nothing written.")
+        if word_count(passphrase) < MIN_WORDS and not args.allow_short_passphrase:
+            raise Fail(f"the passphrase has fewer than {MIN_WORDS} words. "
+                       "Nothing written.")
+    if iterations is None or args.retune:
+        iterations = tune_iterations(cfg["target_seconds"])
+    say(f"Argon2id: {KDF_MEMORY // 2**20} MiB, {iterations} iterations, "
+        f"parallelism {KDF_PARALLELISM}")
+
+    fetch_attachments(shadow, entries)
+    data = build(entries, passphrase, iterations, cfg["database_name"])
+    digest = hashlib.sha256(data).hexdigest()
+
+    results, n_att = [], None
+    for d in dests:
+        if not d["reachable"]:
+            results.append({"name": d["name"], "path": str(d["path"]),
+                            "status": f"pending: {d['why']}"})
+            continue
+        try:
+            n_att = place(data, d["path"], passphrase, entries)
+            status = "written"
+        except Fail as e:
+            status = f"failed: {e}"
+        except OSError as e:
+            status = f"failed: {e.strerror or type(e).__name__}"
+        results.append({"name": d["name"], "path": str(d["path"]),
+                        "status": status})
+
+    say("\nResult:")
+    for r in results:
+        say(f"  {r['name']:<{w}}  {r['status']}")
+    for m in cfg["manual"]:
+        say(f"  manual: {m}")
+    titles = [display_path(e) for e in entries]
+    if old_titles is not None:
+        added = sorted(set(e["title"] for e in entries) - set(old_titles))
+        removed = sorted(set(old_titles) - set(e["title"] for e in entries))
+        if added:
+            say(f"Added since last run: {', '.join(added)}")
+        if removed:
+            say(f"Removed since last run: {', '.join(removed)}")
+
+    written = [r for r in results if r["status"] == "written"]
+    record = {
+        "date": datetime.now().astimezone().isoformat(timespec="seconds"),
+        "shadow": str(shadow_path),
+        "tag": cfg["tag"],
+        "entries": titles,
+        "entry_count": len(entries),
+        "attachment_count": sum(len(e["blobs"]) for e in entries),
+        "sha256": digest,
+        "kdf": {"type": "argon2id", "memory_mib": KDF_MEMORY // 2**20,
+                "iterations": iterations, "parallelism": KDF_PARALLELISM},
+        "destinations": results,
+        "manual": cfg["manual"],
+    }
+    ledger = write_ledger(record)
+    say(f"\n{len(entries)} entries, {record['attachment_count']} attachments, "
+        f"sha256 {digest[:16]}")
+    say(f"Run record: {ledger}")
+
+    if any(r["status"].startswith("failed") for r in results):
+        return 1
+    if len(written) < 2:
+        say("Warning: only one copy written. ICE must never live in one "
+            "place only.")
+        return 3
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Fail as e:
+        print(f"ice-update: {e}", file=sys.stderr)
+        sys.exit(1)
+    except KeyboardInterrupt:
+        print("\nice-update: interrupted, nothing more written", file=sys.stderr)
+        sys.exit(130)
