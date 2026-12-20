@@ -23,15 +23,15 @@ Needs `keepassxc-cli` (the `keepassxc` cask) and `uv`.
 
 What `--apply` does:
 
-1. Asks for the shadow master password (and a YubiKey touch), exports shadow
-   as XML into memory and keeps the entries tagged `ICE`. History and the
-   recycle bin are skipped.
+1. Asks for the shadow master password, exports shadow as XML into memory
+   and keeps the entries tagged `ICE`. History and the recycle bin are
+   skipped. The YubiKey only needs to be plugged in: slot 2 answers without
+   a touch, and a touch types a one-time code from slot 1 instead.
 2. First run: asks for the new ICE passphrase twice and refuses fewer than
    7 words. Later runs: asks once and checks it opens the existing ICE vault
    before anything is written.
 3. Reads each attachment through a named pipe, so it never lands on disk.
-   Each attachment re-opens shadow, so expect a YubiKey touch per attachment
-   if the key needs one.
+   Each attachment re-opens shadow, so each one costs a few seconds.
 4. Builds ICE in memory, keeping entry and group UUIDs, fields, notes, TOTP
    and attachments.
 5. Per destination: writes a temp file next to the target, reopens it with

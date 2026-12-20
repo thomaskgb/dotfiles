@@ -518,9 +518,8 @@ def main():
 
     shadow_pw = secrets.ask("Shadow master password: ")
     if slot:
-        say("Quit Strongbox first: it can hold the YubiKey and block this.")
-        say("Touch the YubiKey only once it blinks. A touch before that types "
-            "a one-time code instead of answering.")
+        say("Keep the YubiKey plugged in. Do not touch it unless it blinks: "
+            "a touch types a one-time code instead.")
     shadow = Shadow(shadow_path, shadow_pw, slot, args.keepassxc_cli)
     entries = parse_tagged(shadow.export_xml(), cfg["tag"])
     if not entries:
