@@ -108,15 +108,15 @@ def main():
         drive = tmp / "My Drive"
         cfg = drive / "mission-control/_config/ice-update/config.toml"
         cfg.parent.mkdir(parents=True)
-        (drive / "crypts/ice").mkdir(parents=True)
+        (drive / "vaults/ice").mkdir(parents=True)
         (tmp / "icloud/ICE").mkdir(parents=True)
         state = tmp / "state"
         cfg.write_text(f'''
-shadow = "crypts/crypt-shadow.kdbx"
+shadow = "vaults/shadow.kdbx"
 target_seconds = 0.2
 [[destination]]
 name = "Drive"
-path = "crypts/ice/ice.kdbx"
+path = "vaults/ice/ice.kdbx"
 [[destination]]
 name = "iCloud"
 path = "{tmp}/icloud/ICE/ice.kdbx"
@@ -125,9 +125,9 @@ name = "go-bag USB"
 path = "/Volumes/ICE-TEST-NOT-MOUNTED/ice.kdbx"
 manual = ["copy ice.kdbx to the partner's phone"]
 ''')
-        shadow = drive / "crypts/crypt-shadow.kdbx"
+        shadow = drive / "vaults/shadow.kdbx"
         tagged = make_shadow(shadow)
-        ice_drive = drive / "crypts/ice/ice.kdbx"
+        ice_drive = drive / "vaults/ice/ice.kdbx"
         ice_cloud = tmp / "icloud/ICE/ice.kdbx"
 
         env = {**os.environ, "ICE_UPDATE_CONFIG": str(cfg),
