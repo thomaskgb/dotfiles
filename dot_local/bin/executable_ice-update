@@ -162,6 +162,36 @@ def word_count(passphrase):
     return len([w for w in re.split(r"[\s\-_.,]+", passphrase) if w])
 
 
+# --------------------------------------------------------------- yubikey ---
+
+def yubikey_present():
+    """True or False when the USB bus can be listed, None when it cannot
+    (then the check is skipped and keepassxc-cli reports any problem)."""
+    if sys.platform == "darwin":
+        cmd, needle = ["ioreg", "-p", "IOUSB", "-w0"], "yubikey"
+    elif shutil.which("lsusb"):
+        cmd, needle = ["lsusb"], "1050:"       # Yubico's USB vendor id
+    else:
+        return None
+    try:
+        out = subprocess.run(cmd, capture_output=True, text=True).stdout
+    except OSError:
+        return None
+    return needle in out.lower()
+
+
+def wait_for_yubikey(secrets):
+    while yubikey_present() is False:
+        if secrets.from_stdin:
+            raise Fail("no YubiKey plugged in")
+        try:
+            input("No YubiKey found. Plug it in and press Enter "
+                  "(Ctrl-C to stop) ")
+        except EOFError:
+            raise Fail("no YubiKey plugged in")
+    say("YubiKey found. Do not touch it: a touch types a one-time code.")
+
+
 # --------------------------------------------------------------- shadow ----
 
 class Shadow:
@@ -516,10 +546,9 @@ def main():
     say(f"ice-update: {'APPLY' if args.apply else 'dry run, nothing is written'}")
     say(f"Shadow: {shadow_path}" + (f" (YubiKey slot {slot})" if slot else ""))
 
-    shadow_pw = secrets.ask("Shadow master password: ")
     if slot:
-        say("Keep the YubiKey plugged in. Do not touch it unless it blinks: "
-            "a touch types a one-time code instead.")
+        wait_for_yubikey(secrets)
+    shadow_pw = secrets.ask("Shadow master password: ")
     shadow = Shadow(shadow_path, shadow_pw, slot, args.keepassxc_cli)
     entries = parse_tagged(shadow.export_xml(), cfg["tag"])
     if not entries:

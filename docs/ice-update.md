@@ -23,21 +23,23 @@ Needs `keepassxc-cli` (the `keepassxc` cask) and `uv`.
 
 What `--apply` does:
 
-1. Asks for the shadow master password, exports shadow as XML into memory
+1. Checks the YubiKey is plugged in and waits for it if not. No touch
+   needed: slot 2 answers by itself, and a touch types a one-time code from
+   slot 1 instead.
+2. Asks for the shadow master password, exports shadow as XML into memory
    and keeps the entries tagged `ICE`. History and the recycle bin are
-   skipped. The YubiKey only needs to be plugged in: slot 2 answers without
-   a touch, and a touch types a one-time code from slot 1 instead.
-2. First run: asks for the new ICE passphrase twice and refuses fewer than
+   skipped.
+3. First run: asks for the new ICE passphrase twice and refuses fewer than
    7 words. Later runs: asks once and checks it opens the existing ICE vault
    before anything is written.
-3. Reads each attachment through a named pipe, so it never lands on disk.
+4. Reads each attachment through a named pipe, so it never lands on disk.
    Each attachment re-opens shadow, so each one costs a few seconds.
-4. Builds ICE in memory, keeping entry and group UUIDs, fields, notes, TOTP
+5. Builds ICE in memory, keeping entry and group UUIDs, fields, notes, TOTP
    and attachments.
-5. Per destination: writes a temp file next to the target, reopens it with
+6. Per destination: writes a temp file next to the target, reopens it with
    the passphrase and checks every entry, field and attachment, copies the
    old file to `ice.kdbx.prev`, then swaps the new one in atomically.
-6. Writes a run record (titles, counts, sha256, destinations, no secrets) to
+7. Writes a run record (titles, counts, sha256, destinations, no secrets) to
    `~/.local/state/ice-update/run-<stamp>.json`.
 
 Exit codes: `0` done, `1` error or a destination failed, `3` only one copy
