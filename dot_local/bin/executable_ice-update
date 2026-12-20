@@ -179,7 +179,11 @@ class Shadow:
 
     def _fail(self, what, res):
         err = (res.stderr or b"").decode(errors="replace").strip()
-        raise Fail(f"keepassxc-cli {what} failed: {err or 'no message'}")
+        hint = ""
+        if self.slot:
+            hint = (f" (YubiKey slot {self.slot}: is Strongbox quit, and is "
+                    "this the challenge-response slot? Try --yubikey-slot 1.)")
+        raise Fail(f"keepassxc-cli {what} failed: {err or 'no message'}{hint}")
 
     def export_xml(self):
         try:
@@ -514,7 +518,9 @@ def main():
 
     shadow_pw = secrets.ask("Shadow master password: ")
     if slot:
-        say("Touch the YubiKey if it blinks.")
+        say("Quit Strongbox first: it can hold the YubiKey and block this.")
+        say("Touch the YubiKey only once it blinks. A touch before that types "
+            "a one-time code instead of answering.")
     shadow = Shadow(shadow_path, shadow_pw, slot, args.keepassxc_cli)
     entries = parse_tagged(shadow.export_xml(), cfg["tag"])
     if not entries:
